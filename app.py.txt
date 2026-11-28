@@ -1,0 +1,203 @@
+# pip install gradio requests pandas
+import requests
+import pandas as pd
+import gradio as gr
+
+API = "https://fantasy.premierleague.com/api"
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+POS = {1: "GK", 2: "DEF", 3: "MID", 4: "FWD"}
+
+
+def get(path):
+    r = requests.get(API + path, headers=HEADERS, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+
+def find_team_id(league_id, team_name, max_pages=40):
+    """Look for a team by name inside one mini-league. Returns (team_id, message)."""
+    name = team_name.strip().lower()
+    matches = []
+    for page in range(1, max_pages + 1):
+        data = get(f"/leagues-classic/{league_id}/standings/?page_standings={page}")
+        st = data["standings"]
+        for r in st["results"]:
+            if r["entry_name"].strip().lower() == name or r["player_name"].strip().lower() == name:
+                matches.append(r)
+        if matches or not st["has_next"]:
+            break
+    if not matches:
+        return None, "مالقيتش الاسم ده في الدوري. اتأكد من الاسم ومن رقم الدوري، أو استخدم رقم الفريق."
+    if len(matches) > 1:
+        names = "، ".join(f"{m['entry_name']} ({m['entry']})" for m in matches[:5])
+        return None, f"في أكتر من فريق بنفس الاسم: {names}. استخدم رقم الفريق."
+    return matches[0]["entry"], ""
+
+
+def load_data():
+    bs = get("/bootstrap-static/")
+    fixtures = get("/fixtures/")
+    players = pd.DataFrame(bs["elements"])
+    teams = {t["id"]: t["short_name"] for t in bs["teams"]}
+    events = bs["events"]
+    cur = [e["id"] for e in events if e["is_current"]]
+    nxt = [e["id"] for e in events if e["is_next"]]
+    gw_now = cur[0] if cur else (nxt[0] - 1 if nxt else 1)
+    gw_next = nxt[0] if nxt else gw_now
+    for c in ["form", "ep_next", "points_per_game", "selected_by_percent"]:
+        players[c] = players[c].astype(float)
+    return players, teams, fixtures, gw_now, gw_next
+
+
+def next_fixtures(team_id, fixtures, teams, gw_next, n=3):
+    out = []
+    for f in fixtures:
+        if f["event"] is None or f["event"] < gw_next or f["finished"]:
+            continue
+        if f["team_h"] == team_id:
+            out.append((f["event"], teams[f["team_a"]] + " (H)", f["team_h_difficulty"]))
+        elif f["team_a"] == team_id:
+            out.append((f["event"], teams[f["team_h"]] + " (A)", f["team_a_difficulty"]))
+    out.sort()
+    return out[:n]
+
+
+def add_scores(players, teams, fixtures, gw_next):
+    fx_text, fx_ease = [], []
+    for t in players["team"]:
+        fx = next_fixtures(t, fixtures, teams, gw_next)
+        fx_text.append(", ".join(o for _, o, _ in fx) or "-")
+        # 5 = very easy, 1 = very hard
+        fx_ease.append(sum(6 - d for _, _, d in fx) / len(fx) if fx else 0)
+    players = players.copy()
+    players["fixtures"] = fx_text
+    players["ease"] = fx_ease
+    # Simple score: form + expected points next GW + easier fixtures
+    players["score"] = players["form"] + players["ep_next"] + players["ease"] * 0.5
+    # Players who are injured / doubtful get a penalty
+    chance = players["chance_of_playing_next_round"].fillna(100) / 100
+    players["score"] = players["score"] * chance
+    return players
+
+
+def squad_table(df):
+    t = df[["web_name", "pos", "form", "ep_next", "fixtures", "score", "news"]].copy()
+    t.columns = ["Player", "Pos", "Form", "Expected pts", "Next fixtures", "Score", "News"]
+    return t.round(2)
+
+
+def pitch_html(squad, captain_name):
+    def card(r):
+        is_c = r["web_name"] == captain_name
+        badge = " (C)" if is_c else ""
+        border = "3px solid gold" if is_c else "1px solid white"
+        return (
+            f"<div style='display:inline-block;margin:6px;padding:6px 10px;"
+            f"background:rgba(0,0,0,.55);color:white;border-radius:8px;border:{border};"
+            f"min-width:80px;text-align:center'>{r['web_name']}{badge}<br>"
+            f"<small>{r['fixtures'].split(',')[0]}</small></div>"
+        )
+
+    starters = squad[squad["position_slot"] <= 11]
+    bench = squad[squad["position_slot"] > 11]
+    rows = ""
+    for p in [1, 2, 3, 4]:
+        line = starters[starters["element_type"] == p]
+        rows += "<div style='text-align:center'>" + "".join(card(r) for _, r in line.iterrows()) + "</div>"
+    bench_html = "<div style='text-align:center;margin-top:10px;color:white'>Bench:<br>" + \
+        "".join(card(r) for _, r in bench.iterrows()) + "</div>"
+    return (
+        "<div style='background:linear-gradient(#1b8f3a,#0f6a28);padding:16px;"
+        "border-radius:14px'>" + rows + bench_html + "</div>"
+    )
+
+
+STATE = {}
+
+
+def analyse(team_id, league_id="", team_name=""):
+    team_id = str(team_id or "").strip()
+    if not team_id and str(league_id or "").strip() and str(team_name or "").strip():
+        try:
+            found, msg = find_team_id(int(str(league_id).strip()), team_name)
+        except Exception as e:
+            return f"حصل خطأ في البحث: {e}", None, None, gr.update(choices=[]), ""
+        if found is None:
+            return msg, None, None, gr.update(choices=[]), ""
+        team_id = str(found)
+    try:
+        team_id = int(team_id)
+    except ValueError:
+        return "اكتب رقم الفريق (أرقام بس)، أو رقم الدوري + اسم الفريق.", None, None, gr.update(choices=[]), ""
+    try:
+        players, teams, fixtures, gw_now, gw_next = load_data()
+        players = add_scores(players, teams, fixtures, gw_next)
+        players["pos"] = players["element_type"].map(POS)
+        entry = get(f"/entry/{team_id}/")
+        picks = get(f"/entry/{team_id}/event/{gw_now}/picks/")
+    except Exception as e:
+        return f"حصل خطأ: {e}. اتأكد من رقم الفريق.", None, None, gr.update(choices=[]), ""
+
+    pk = pd.DataFrame(picks["picks"])[["element", "position", "is_captain"]]
+    pk = pk.rename(columns={"position": "position_slot"})
+    squad = pk.merge(players, left_on="element", right_on="id")
+    squad = squad.sort_values("position_slot")
+    best = squad[squad["position_slot"] <= 11].sort_values("score", ascending=False)
+
+    # players you do not own, best score per position, price limit = selling room estimate
+    owned = set(squad["id"])
+    bank = picks["entry_history"]["bank"] / 10
+    others = players[~players["id"].isin(owned) & (players["minutes"] > 300)]
+    ideas = []
+    for p in [1, 2, 3, 4]:
+        worst = squad[squad["element_type"] == p].sort_values("score").iloc[0]
+        limit = worst["now_cost"] / 10 + bank
+        c = others[(others["element_type"] == p) & (others["now_cost"] / 10 <= limit)]
+        c = c.sort_values("score", ascending=False).head(1)
+        for _, r in c.iterrows():
+            ideas.append(f"{worst['web_name']} -> {r['web_name']} ({r['pos']}, £{r['now_cost']/10}, form {r['form']}, {r['fixtures']})")
+
+    STATE["squad"] = squad
+    STATE["gw"] = gw_now
+    top = best.iloc[0]
+    name = f"{entry['player_first_name']} {entry['player_last_name']}"
+    summary = (
+        f"فريق: {entry['name']} ({name}) | GW{gw_now} | Bank £{bank}\n"
+        f"الكابتن المقترح للجولة الجاية (GW{gw_next}): {top['web_name']} "
+        f"(form {top['form']}, expected {top['ep_next']}, {top['fixtures']})\n\n"
+        "اقتراحات تبديل (أعلى لاعب مش عندك في كل مركز، في حدود الميزانية):\n"
+        + "\n".join(ideas)
+    )
+    names = list(best["web_name"])
+    return summary, squad_table(squad), pitch_html(squad, top["web_name"]), \
+        gr.update(choices=names, value=top["web_name"]), ""
+
+
+def choose_captain(name):
+    if "squad" not in STATE or not name:
+        return "حلل الفريق الأول.", ""
+    squad = STATE["squad"]
+    return f"تم اختيار {name} كابتن (للعرض هنا بس، مش بيتغير في موقع FPL).", pitch_html(squad, name)
+
+
+CSS = "<style>body, .gradio-container {background: linear-gradient(135deg,#0b132b,#1c2541,#3a506b) !important;}</style>"
+with gr.Blocks(title="FPL Helper") as app:
+    gr.HTML(CSS)
+    gr.Markdown("# FPL Helper ⚽\nاكتب رقم فريقك (Team ID) من رابط صفحة Points في موقع FPL.")
+    tid = gr.Textbox(label="Team ID", placeholder="مثال: 100000")
+    gr.Markdown("أو بالاسم: رقم دوري صغير (mini-league) انت فيه + اسم فريقك بالظبط (سيب Team ID فاضي)")
+    league = gr.Textbox(label="League ID (اختياري)")
+    tname = gr.Textbox(label="اسم الفريق (اختياري)")
+    btn = gr.Button("حلّل فريقي", variant="primary")
+    summary = gr.Textbox(label="النتيجة", lines=9)
+    table = gr.Dataframe(label="تشكيلتك")
+    pitch = gr.HTML()
+    with gr.Row():
+        cap = gr.Dropdown(label="اختار الكابتن", choices=[])
+        cap_btn = gr.Button("ثبّت الكابتن على التشكيلة")
+    cap_msg = gr.Textbox(label="")
+    btn.click(analyse, [tid, league, tname], [summary, table, pitch, cap, cap_msg])
+    cap_btn.click(choose_captain, cap, [cap_msg, pitch])
+
+if __name__ == "__main__":
+    app.launch()
